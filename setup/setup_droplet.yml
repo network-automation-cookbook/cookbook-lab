@@ -2,7 +2,7 @@
 #### Bootstrap cookbook-lab-droplet
 - name: Bootstrap cookbook-lab-droplet
   hosts: "{{ lookup('ansible.builtin.env', 'DO_DROPLET_NAME') }}"
-  gather_facts: false
+  gather_facts: true
   tasks:
     - name: Wait for connection to cookbook-lab-droplet
       ansible.builtin.wait_for_connection:
@@ -12,8 +12,28 @@
       ansible.builtin.apt:
         name: aptitude
         state: latest
+
+    - name: Install Latest Updates
+      ansible.builtin.apt:
+        upgrade: full
+        update_cache: true
       tags:
         - skip_ansible_lint
+      retries: 3
+      delay: 10
+      register: apt_upgrade
+      until: apt_upgrade is succeeded
+
+    - name: Check if reboot is required
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: reboot_required
+
+    - name: Reboot if required
+      ansible.builtin.reboot:
+        msg: "Reboot triggered by full upgrade"
+        reboot_timeout: 300
+      when: reboot_required.stat.exists
 
     - name: Install or upgrade system dependencies
       ansible.builtin.apt:
@@ -23,10 +43,12 @@
           - curl
           - software-properties-common
           - python3-pip
-          - virtualenv
+          - python3-venv
           - python3-setuptools
           - apache2-utils
           - git
+          - curl
+          - gnupg
           # - bpfcc-tools
           # - linux-headers-$(uname -r)
         state: latest
@@ -37,51 +59,79 @@
       register: apt_install
       until: apt_install is succeeded
 
-    - name: Download Docker
-      ansible.builtin.get_url:
-        url: https://get.docker.com
-        dest: /tmp/get-docker.sh
+    - name: Create Keyrings directory
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
         mode: "0755"
 
-    - name: Install Docker
-      ansible.builtin.command: bash -c /tmp/get-docker.sh
-      register: docker_install
-      retries: 3
-      delay: 10
-      changed_when: docker_install.rc != 0
+    - name: Download Docker GPG key
+      ansible.builtin.get_url:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        dest: /etc/apt/keyrings/docker.asc
+        mode: "0644"
+        force: true
 
-    - name: Install Python packages
-      ansible.builtin.pip:
-        name:
-          - docker
+    - name: Set permissions on keyring
+      ansible.builtin.file:
+        path: /etc/apt/keyrings/docker.asc
+        mode: '0644'
+
+    - name: Add Docker APT Repository
+      ansible.builtin.apt_repository:
+        repo: "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu {{ ansible_facts['distribution_release'] }} stable"
+        state: present
+        filename: docker
+        update_cache: true
+
+    - name: Create Docker config directory
+      ansible.builtin.file:
+        path: /etc/docker
+        state: directory
+        mode: "0755"
+
+    - name: Create Docker to use overlay2 storage driver
+      ansible.builtin.copy:
+        dest: /etc/docker/daemon.json
+        content: |
+         {
+           "storage-driver": "overlay2"
+         }
+        mode: "0644"
+
+    - name: Install docker and python docker module
+      ansible.builtin.apt:
+        pkg:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - python3-docker
         state: latest
       tags:
         - skip_ansible_lint
+      retries: 3
+      delay: 10
+      register: apt_install
+      until: apt_install is succeeded
 
-    - name: Download Miniconda python environment
-      ansible.builtin.get_url:
-        url: https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh
-        # url: https://repo.anaconda.com/miniconda/Miniconda3-py310_23.5.2-0-Linux-x86_64.sh
-        dest: /tmp/install-miniconda.sh
-        mode: "0550"
+    - name: Create Python Virtual Environment
+      ansible.builtin.command: python3 -m venv $HOME/.venv
+      args:
+        creates: $HOME/.venv
 
-    - name: Install Miniconda
-      ansible.builtin.shell: bash /tmp/install-miniconda.sh -b -p $HOME/miniconda
-      register: miniconda_install
-      failed_when:
-        - "'ERROR: File or directory already exists' not in miniconda_install.stderr"
-        - "'installation finished.' not in miniconda_install.stdout"
-      changed_when: "'ERROR: File or directory already exists' not in miniconda_install.stderr"
+    - name: Install packages into the venv
+      ansible.builtin.pip:
+        name:
+          - python-dotenv
+          - typing_extensions
+          - typer
+        virtualenv: "$HOME/.venv"
+        virtualenv_command: "/usr/bin/python3 -m venv"
 
-    - name: Remove Miniconda installer
-      ansible.builtin.file:
-        state: absent
-        path: /tmp/install-miniconda.sh
-
-    - name: Add miniconda bin to path
-      ansible.builtin.shell: echo 'export PATH=$HOME/miniconda/bin:$PATH' >> $HOME/.bashrc
-      register: miniconda_path
-      changed_when: miniconda_path.rc != 0
+    - name: Add virtual environment bin to path
+      ansible.builtin.shell: echo 'export PATH=$HOME/.venv/bin:$PATH' >> $HOME/.bashrc
+      register: venv_path
+      changed_when: venv_path.rc != 0
 
     - name: Create localhost records in /etc/hosts
       ansible.builtin.lineinfile:
@@ -129,9 +179,9 @@
 - name: Setup labcli app
   hosts: "{{ lookup('ansible.builtin.env', 'DO_DROPLET_NAME') }}"
   vars:
-    ansible_python_interpreter: /root/miniconda/bin/python
+    ansible_python_interpreter: /root/.venv/bin/python
   environment:
-    PATH: "/root/miniconda/bin:/root/.local/bin:{{ ansible_env.PATH }}"
+    PATH: "/root/.venv/bin:/root/.local/bin:{{ ansible_facts['env']['PATH'] }}"
   tasks:
     - name: Clone cookbook-lab
       ansible.builtin.git:
@@ -168,10 +218,10 @@
       retries: 50
       delay: 10
 
-    # For now, we don't initialize Nautobot data
-    # - name: Initialize Nautobot data
-    #   ansible.builtin.shell:
-    #     cmd: "cd /root/cookbook-lab && labcli utils load-nautobot"
-    #     executable: /bin/bash
-    #   register: labcli_run
-    #   changed_when: labcli_run.rc != 0
+      # For now, we don't initialize Nautobot data
+      # - name: Initialize Nautobot data
+      #   ansible.builtin.shell:
+      #     cmd: "cd /root/cookbook-lab && labcli utils load-nautobot"
+      #     executable: /bin/bash
+      #   register: labcli_run
+      #   changed_when: labcli_run.rc != 0
